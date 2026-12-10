@@ -21,6 +21,8 @@ type MemoryStore struct {
 	messages     [][]byte
 	enqueueHook  func(run AnalysisRun, message []byte) error
 	slugIndex    map[string]string
+	reviews      []string
+	deployments  map[string]DeploymentRecord
 }
 
 // NewMemoryStore returns an empty memory store.
@@ -244,6 +246,66 @@ func (s *MemoryStore) CreateQueuedAnalysis(_ context.Context, run AnalysisRun, m
 	copied := append([]byte(nil), message...)
 	s.messages = append(s.messages, copied)
 	return normalized, nil
+}
+
+// OrgByInstallation returns the organization connected to a GitHub installation.
+func (s *MemoryStore) OrgByInstallation(_ context.Context, installationID string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, integration := range s.integrations {
+		if integration.Provider == "github" && integration.ExternalAccountID == installationID {
+			return integration.OrganizationID, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
+// OrgByRepository returns the organization that owns a repository full name.
+func (s *MemoryStore) OrgByRepository(_ context.Context, fullName string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, repo := range s.repos {
+		if strings.EqualFold(repo.FullName, fullName) {
+			project, ok := s.projects[repo.ProjectID]
+			if ok {
+				return project.OrganizationID, nil
+			}
+		}
+	}
+	return "", ErrNotFound
+}
+
+// SavePullReview records a read-only review for tests.
+func (s *MemoryStore) SavePullReview(_ context.Context, fullName string, _ int, _, _, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reviews = append(s.reviews, fullName)
+	return nil
+}
+
+// FindDeployment implements Store.
+func (s *MemoryStore) FindDeployment(_ context.Context, key string) (DeploymentRecord, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.deployments[key]
+	return record, ok, nil
+}
+
+// InsertDeployment implements Store.
+func (s *MemoryStore) InsertDeployment(_ context.Context, record DeploymentRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deployments == nil {
+		s.deployments = map[string]DeploymentRecord{}
+	}
+	if _, ok := s.deployments[record.Key]; ok {
+		return ErrConflict
+	}
+	if record.ID == "" {
+		record.ID = record.Key
+	}
+	s.deployments[record.Key] = record
+	return nil
 }
 
 func newUUID() (string, error) {

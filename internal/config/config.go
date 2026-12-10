@@ -53,6 +53,8 @@ type Config struct {
 	AppOrigin string
 	// StateSecret signs GitHub App connect state. Falls back to the JWT secret.
 	StateSecret string
+	// GitHubWebhookSecret verifies pull request webhook signatures.
+	GitHubWebhookSecret string
 }
 
 // FromEnv parses configuration from environ entries in KEY=VALUE form.
@@ -119,6 +121,7 @@ func FromEnv(environ []string) (Config, error) {
 	}
 
 	cfg.AppOrigin = strings.TrimRight(strings.TrimSpace(values["CORE_APP_ORIGIN"]), "/")
+	cfg.GitHubWebhookSecret = strings.TrimSpace(values["GITHUB_WEBHOOK_SECRET"])
 	cfg.StateSecret = firstNonEmpty(values, "CORE_STATE_SECRET", "SUPABASE_JWT_SECRET")
 
 	return cfg, nil

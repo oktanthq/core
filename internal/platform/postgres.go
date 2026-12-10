@@ -282,6 +282,108 @@ func withTx(ctx context.Context, begin func(context.Context) (txConn, error), fn
 	return tx.Commit(ctx)
 }
 
+// OrgByInstallation returns the organization for a connected GitHub installation.
+func (s *Postgres) OrgByInstallation(ctx context.Context, installationID string) (string, error) {
+	var orgID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT organization_id FROM integrations
+		WHERE provider = 'github' AND external_account_id = $1 AND organization_id IS NOT NULL
+		LIMIT 1`, installationID).Scan(&orgID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return orgID, err
+}
+
+// OrgByRepository returns the organization that owns a repository full name.
+func (s *Postgres) OrgByRepository(ctx context.Context, fullName string) (string, error) {
+	var orgID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT p.organization_id FROM repositories r
+		JOIN projects p ON p.id = r.project_id
+		WHERE lower(r.full_name) = lower($1)
+		LIMIT 1`, fullName).Scan(&orgID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return orgID, err
+}
+
+// SavePullReview stores a read-only review against the connected repository.
+func (s *Postgres) SavePullReview(ctx context.Context, fullName string, number int, sha, status, deliveryID string) error {
+	var repoID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id FROM repositories WHERE lower(full_name) = lower($1) LIMIT 1
+	`, fullName).Scan(&repoID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var pullID string
+	err = s.pool.QueryRow(ctx, `
+		SELECT id FROM pull_requests WHERE repository_id = $1 AND number = $2 LIMIT 1
+	`, repoID, number).Scan(&pullID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = s.pool.QueryRow(ctx, `
+			INSERT INTO pull_requests (repository_id, number, title, state, head_sha)
+			VALUES ($1, $2, $3, 'open', NULLIF($4, ''))
+			RETURNING id
+		`, repoID, number, "Pull request", sha).Scan(&pullID)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO pr_reviews (pull_request_id, status, review_result)
+		VALUES ($1, $2, jsonb_build_object('delivery_id', $3::text, 'sha', $4::text, 'published', false))
+	`, pullID, status, deliveryID, sha)
+	return err
+}
+
+// FindDeployment returns the deployment stored for an idempotency key.
+func (s *Postgres) FindDeployment(ctx context.Context, key string) (DeploymentRecord, bool, error) {
+	var record DeploymentRecord
+	err := s.pool.QueryRow(ctx, `
+		SELECT d.id::text, $1, d.project_id::text, d.status,
+		       COALESCE(d.external_deployment_id, ''), COALESCE(d.deployment_url, ''),
+		       d.environment, COALESCE(d.commit_sha, '')
+		FROM deployment_events e
+		JOIN deployments d ON d.id = e.deployment_id
+		WHERE e.event_type = 'requested' AND e.details->>'idempotency_key' = $1
+		LIMIT 1
+	`, key).Scan(&record.ID, &record.Key, &record.ProjectID, &record.Status, &record.RunID, &record.RunURL, &record.Environment, &record.SHA)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DeploymentRecord{}, false, nil
+	}
+	return record, err == nil, err
+}
+
+// InsertDeployment writes the deployment only after the provider run exists.
+func (s *Postgres) InsertDeployment(ctx context.Context, record DeploymentRecord) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var id string
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO deployments (project_id, status, environment, external_deployment_id, deployment_url, commit_sha)
+		VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''))
+		RETURNING id::text
+	`, record.ProjectID, record.Status, record.Environment, record.RunID, record.RunURL, record.SHA).Scan(&id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO deployment_events (deployment_id, event_type, details)
+		VALUES ($1, 'requested', jsonb_build_object('idempotency_key', $2::text, 'run_id', $3::text))
+	`, id, record.Key, record.RunID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func enqueueAnalysis(ctx context.Context, q execQuerier, run AnalysisRun, message []byte) error {
 	analyzers, err := json.Marshal(run.RequestedAnalyzers)
 	if err != nil {

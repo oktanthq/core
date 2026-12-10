@@ -141,6 +141,23 @@ type Store interface {
 	RepositoryByID(ctx context.Context, id string) (Repository, error)
 	ActiveAnalysis(ctx context.Context, repoID, sha, analysisType string) (AnalysisRun, error)
 	CreateQueuedAnalysis(ctx context.Context, run AnalysisRun, message []byte) (AnalysisRun, error)
+	OrgByInstallation(ctx context.Context, installationID string) (string, error)
+	OrgByRepository(ctx context.Context, fullName string) (string, error)
+	SavePullReview(ctx context.Context, fullName string, number int, sha, status, deliveryID string) error
+	FindDeployment(ctx context.Context, key string) (DeploymentRecord, bool, error)
+	InsertDeployment(ctx context.Context, record DeploymentRecord) error
+}
+
+// DeploymentRecord is a workflow run stored for one idempotency key.
+type DeploymentRecord struct {
+	ID          string
+	Key         string
+	ProjectID   string
+	Status      string
+	RunID       string
+	RunURL      string
+	Environment string
+	SHA         string
 }
 
 // RoleAtLeast reports whether role meets minRole (owner > admin > member).

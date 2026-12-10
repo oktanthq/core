@@ -35,12 +35,13 @@ func main() {
 	slog.SetDefault(logger)
 
 	opts := httpapi.Options{
-		Logger:       logger,
-		Version:      version,
-		Projects:     project.NewMemoryStore(),
-		GitHubWebURL: cfg.GitHubWebURL,
-		AppOrigin:    cfg.AppOrigin,
-		StateSecret:  cfg.StateSecret,
+		Logger:        logger,
+		Version:       version,
+		Projects:      project.NewMemoryStore(),
+		GitHubWebURL:  cfg.GitHubWebURL,
+		AppOrigin:     cfg.AppOrigin,
+		StateSecret:   cfg.StateSecret,
+		WebhookSecret: cfg.GitHubWebhookSecret,
 	}
 
 	if cfg.SupabaseJWTSecret != "" {
@@ -65,6 +66,7 @@ func main() {
 		store := platform.NewPostgres(pool)
 		opts.Platform = store
 		opts.ReadyCheck = store.Ping
+		opts.Reviews = httpapi.NewPlatformReviews(store)
 	}
 
 	if cfg.GitHubAppID != "" && cfg.GitHubAppPrivateKey != "" {
@@ -80,6 +82,7 @@ func main() {
 			os.Exit(1)
 		}
 		opts.GitHub = gh
+		opts.Workflow = gh
 	}
 
 	api := httpapi.New(opts)

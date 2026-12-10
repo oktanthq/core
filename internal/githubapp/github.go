@@ -3,6 +3,7 @@
 package githubapp
 
 import (
+	"context"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -156,6 +158,121 @@ func (c *Client) CreateInstallationToken(installationID int64, repoFullName stri
 		}
 	}
 	return Access{Token: parsed.Token, ExpiresAt: expires.UTC()}, nil
+}
+
+// DispatchWorkflow starts a workflow file and returns the newest matching run.
+// GitHub accepts the dispatch with an empty body, so the run is read afterwards.
+func (c *Client) DispatchWorkflow(ctx context.Context, installationID int64, fullName, workflow, ref string) (string, string, error) {
+	if c == nil {
+		return "", "", errors.New("github app is not configured")
+	}
+	access, err := c.installationToken(installationID, fullName, map[string]string{
+		"actions":  "write",
+		"contents": "read",
+	})
+	if err != nil {
+		return "", "", err
+	}
+	workflow = strings.TrimSpace(workflow)
+	ref = strings.TrimSpace(ref)
+	if workflow == "" || ref == "" || !strings.Contains(fullName, "/") {
+		return "", "", errors.New("workflow dispatch requires a repository, workflow, and ref")
+	}
+	dispatchURL := fmt.Sprintf("%s/repos/%s/actions/workflows/%s/dispatches", c.apiURL, fullName, url.PathEscape(workflow))
+	raw, err := json.Marshal(map[string]string{"ref": ref})
+	if err != nil {
+		return "", "", err
+	}
+	if err := c.githubJSON(ctx, http.MethodPost, dispatchURL, access.Token, raw, nil); err != nil {
+		return "", "", err
+	}
+	listURL := fmt.Sprintf("%s/repos/%s/actions/workflows/%s/runs?event=workflow_dispatch&per_page=1", c.apiURL, fullName, url.PathEscape(workflow))
+	var listed struct {
+		WorkflowRuns []struct {
+			ID      int64  `json:"id"`
+			HTMLURL string `json:"html_url"`
+		} `json:"workflow_runs"`
+	}
+	if err := c.githubJSON(ctx, http.MethodGet, listURL, access.Token, nil, &listed); err != nil {
+		return "", "", err
+	}
+	if len(listed.WorkflowRuns) == 0 || listed.WorkflowRuns[0].ID == 0 {
+		return "", "", errors.New("workflow dispatched without a run id")
+	}
+	run := listed.WorkflowRuns[0]
+	return fmt.Sprintf("%d", run.ID), run.HTMLURL, nil
+}
+
+func (c *Client) installationToken(installationID int64, repoFullName string, permissions map[string]string) (Access, error) {
+	if installationID <= 0 {
+		return Access{}, errors.New("installation id is required")
+	}
+	appJWT, err := c.appJWT()
+	if err != nil {
+		return Access{}, err
+	}
+	body := map[string]any{"permissions": permissions}
+	if name := repoName(repoFullName); name != "" {
+		body["repositories"] = []string{name}
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return Access{}, err
+	}
+	tokenURL := fmt.Sprintf("%s/app/installations/%d/access_tokens", c.apiURL, installationID)
+	var parsed struct {
+		Token     string `json:"token"`
+		ExpiresAt string `json:"expires_at"`
+	}
+	if err := c.githubJSON(context.Background(), http.MethodPost, tokenURL, appJWT, raw, &parsed); err != nil || parsed.Token == "" {
+		if err != nil {
+			return Access{}, err
+		}
+		return Access{}, fmt.Errorf("github installation token: decode failed")
+	}
+	expires := c.now().Add(tokenTTL)
+	if parsed.ExpiresAt != "" {
+		if t, err := time.Parse(time.RFC3339, parsed.ExpiresAt); err == nil {
+			expires = t
+		}
+	}
+	return Access{Token: parsed.Token, ExpiresAt: expires.UTC()}, nil
+}
+
+func (c *Client) githubJSON(ctx context.Context, method, endpoint, token string, body []byte, out any) error {
+	var reader io.Reader
+	if body != nil {
+		reader = strings.NewReader(string(body))
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("github request failed")
+	}
+	defer resp.Body.Close()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("github response read failed")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("github status %d", resp.StatusCode)
+	}
+	if out == nil || len(respBody) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(respBody, out); err != nil {
+		return fmt.Errorf("github response decode failed")
+	}
+	return nil
 }
 
 // ResolveCommit returns the SHA for ref (branch, tag, or SHA) using the installation token.
